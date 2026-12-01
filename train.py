@@ -1,28 +1,81 @@
-import os
+import json
 import logging
-import yaml
+import os
+from pathlib import Path
+
 import torch
 import wandb
-from pathlib import Path
-from torch import nn, optim
+import yaml
+from torch import optim
 from torch.utils.data import DataLoader, random_split
 from tqdm import tqdm
 
+from evaluate import evaluate
+from losses import binary_focal_loss, dice_loss, soft_cldice_loss
 from unet import UNet
 from utils.dataset_loading import (
     WrinkleDataset,
-    get_debug_transforms,
     get_augmentation_transforms,
+    get_debug_transforms,
 )
-
-from evaluate import evaluate
-from losses import binary_focal_loss, dice_loss
 
 
 # Load YAML configuration
 def load_config(config_file):
     with open(config_file, "r") as file:
         return yaml.safe_load(file)
+
+
+def create_dataset_splits(
+    image_dir,
+    mask_dir,
+    val_percent,
+    test_percent=0.0,
+    augmentation=True,
+    dilate_mask=False,
+    seed=42,
+):
+    """Build disjoint train, val, and optional test Subsets without transform leakage."""
+    train_transform = (
+        get_augmentation_transforms() if augmentation else get_debug_transforms()
+    )
+    eval_transform = get_debug_transforms()
+
+    train_dataset = WrinkleDataset(
+        image_dir=image_dir,
+        mask_dir=mask_dir,
+        transform=train_transform,
+        calculate_weights=False,
+        dilate_mask=dilate_mask,
+    )
+    eval_dataset = WrinkleDataset(
+        image_dir=image_dir,
+        mask_dir=mask_dir,
+        transform=eval_transform,
+        calculate_weights=False,
+        dilate_mask=False,
+    )
+
+    n_total = len(train_dataset)
+    n_test = int(n_total * test_percent) if test_percent > 0 else 0
+    n_val = int(n_total * val_percent)
+    n_train = n_total - n_val - n_test
+
+    generator = torch.Generator().manual_seed(seed)
+    if n_test > 0:
+        train_indices, val_indices, test_indices = random_split(
+            range(n_total), [n_train, n_val, n_test], generator=generator
+        )
+        test_set = torch.utils.data.Subset(eval_dataset, list(test_indices))
+    else:
+        train_indices, val_indices = random_split(
+            range(n_total), [n_train, n_val], generator=generator
+        )
+        test_set = None
+
+    train_set = torch.utils.data.Subset(train_dataset, list(train_indices))
+    val_set = torch.utils.data.Subset(eval_dataset, list(val_indices))
+    return train_set, val_set, test_set
 
 
 def create_train_val_datasets(
@@ -34,37 +87,15 @@ def create_train_val_datasets(
     seed=42,
 ):
     """Build train and validation Subsets without leaking train transforms into val."""
-    train_transform = (
-        get_augmentation_transforms() if augmentation else get_debug_transforms()
-    )
-    val_transform = get_debug_transforms()
-
-    train_dataset = WrinkleDataset(
+    train_set, val_set, _ = create_dataset_splits(
         image_dir=image_dir,
         mask_dir=mask_dir,
-        transform=train_transform,
-        calculate_weights=False,
+        val_percent=val_percent,
+        test_percent=0.0,
+        augmentation=augmentation,
         dilate_mask=dilate_mask,
+        seed=seed,
     )
-    val_dataset = WrinkleDataset(
-        image_dir=image_dir,
-        mask_dir=mask_dir,
-        transform=val_transform,
-        calculate_weights=False,
-        dilate_mask=False,
-    )
-
-    n_total = len(train_dataset)
-    n_val = int(n_total * val_percent)
-    n_train = n_total - n_val
-
-    generator = torch.Generator().manual_seed(seed)
-    train_indices, val_indices = random_split(
-        range(n_total), [n_train, n_val], generator=generator
-    )
-
-    train_set = torch.utils.data.Subset(train_dataset, list(train_indices))
-    val_set = torch.utils.data.Subset(val_dataset, list(val_indices))
     return train_set, val_set
 
 
@@ -75,10 +106,13 @@ def train_model(model, device, config):
     batch_size = config["batch_size"]
     learning_rate = config["learning_rate"]
     val_percent = config["val_percent"]
+    test_percent = config.get("test_percent", 0.0)
     weight_decay = config["weight_decay"]
     gradient_clipping = config["gradient_clipping"]
     amp = config["amp"]
     dilate_mask = config.get("dilate_mask", False)
+    batch_dice = config.get("batch_dice", False)
+    cldice_weight = config.get("cldice_weight", 0.0)
     checkpoint_dir = Path(config["checkpoint_dir"])
     image_dir = Path(config["image_dir"])
     mask_dir = Path(config["mask_dir"])
@@ -105,11 +139,12 @@ def train_model(model, device, config):
     if len(image_files) == 0:
         raise RuntimeError(f"No image files found in: {image_dir}")
 
-    # Create train/val datasets (augmentations and dilation applied to train only)
-    train_set, val_set = create_train_val_datasets(
+    # Create train/val/test datasets (augmentations and dilation applied to train only)
+    train_set, val_set, test_set = create_dataset_splits(
         image_dir=image_dir,
         mask_dir=mask_dir,
         val_percent=val_percent,
+        test_percent=test_percent,
         augmentation=config["augmentation"],
         dilate_mask=dilate_mask,
     )
@@ -123,6 +158,11 @@ def train_model(model, device, config):
     }
     train_loader = DataLoader(train_set, shuffle=True, **loader_args)
     val_loader = DataLoader(val_set, shuffle=False, **loader_args)
+    test_loader = (
+        DataLoader(test_set, shuffle=False, **loader_args)
+        if test_set is not None
+        else None
+    )
 
     # Optimizer and scheduler
     optimizer = optim.AdamW(
@@ -172,12 +212,17 @@ def train_model(model, device, config):
                             device.type if device.type != "mps" else "cpu", enabled=amp
                         ):
                             masks_pred = model(images)  # Raw logits
-                            # Calculate losses separately
+                            pred_probs_for_loss = torch.sigmoid(masks_pred)
                             focal_loss_val = binary_focal_loss(masks_pred, true_masks)
                             dice_loss_val = dice_loss(
-                                torch.sigmoid(masks_pred), true_masks
+                                pred_probs_for_loss, true_masks, batch_dice=batch_dice
                             )
                             loss = focal_loss_val + dice_loss_val
+                            if cldice_weight > 0:
+                                cldice_loss_val = soft_cldice_loss(
+                                    pred_probs_for_loss, true_masks
+                                )
+                                loss = loss + cldice_weight * cldice_loss_val
 
                         # Backward pass
                         optimizer.zero_grad(set_to_none=True)
@@ -278,9 +323,18 @@ def train_model(model, device, config):
                     "all_metrics": val_score,
                 }
 
-                # Save best model
+                # Save best model and architecture metadata
                 checkpoint_dir.mkdir(parents=True, exist_ok=True)
                 torch.save(best_model_info, checkpoint_dir / "best_checkpoint.pth")
+                model_meta = {
+                    "n_channels": model.n_channels,
+                    "n_classes": model.n_classes,
+                    "bilinear": model.bilinear,
+                    "use_attention": model.use_attention,
+                }
+                (checkpoint_dir / "model_config.json").write_text(
+                    json.dumps(model_meta, indent=2)
+                )
 
                 # Log best metrics
                 wandb.log(
@@ -295,6 +349,7 @@ def train_model(model, device, config):
                 patience_counter += 1
 
             # Save regular checkpoint (optional, for recovery)
+            checkpoint_dir.mkdir(parents=True, exist_ok=True)
             torch.save(
                 {
                     "epoch": epoch,
@@ -312,6 +367,22 @@ def train_model(model, device, config):
                 logging.info(f"Early stopping after {epoch + 1} epochs")
                 break
 
+        if test_loader is not None and best_model_info is not None:
+            model.load_state_dict(best_model_info["model_state_dict"])
+            test_score = evaluate(
+                model,
+                test_loader,
+                device,
+                amp=amp,
+                log_images=True,
+                save_images=True,
+                epoch=best_model_info["epoch"],
+                run_name=wandb.run.name,
+                mode="test",
+            )
+            wandb.log({f"test/{k}": v for k, v in test_score.items()})
+            logging.info("Test metrics: %s", test_score)
+
     except KeyboardInterrupt:
         logging.info("Training interrupted by user")
     except Exception as e:
@@ -320,6 +391,7 @@ def train_model(model, device, config):
     finally:
         # If training was interrupted, ensure we still have the best model saved
         if best_model_info is not None:
+            checkpoint_dir.mkdir(parents=True, exist_ok=True)
             torch.save(best_model_info, checkpoint_dir / "best_checkpoint.pth")
 
         # Save final state in a separate file

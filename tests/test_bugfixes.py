@@ -23,6 +23,7 @@ def _import_with_stubs(module_name, stub_names):
                     if sub == "torchmetrics.classification":
                         for cls_name in (
                             "BinaryAUROC",
+                            "BinaryAveragePrecision",
                             "BinaryF1Score",
                             "BinaryJaccardIndex",
                             "BinaryPrecision",
@@ -95,6 +96,44 @@ def test_create_train_val_datasets_isolates_augmentations_and_dilation(tmp_path)
     assert torch.equal(sample_a["mask"], sample_b["mask"])
 
 
+def test_create_dataset_splits_supports_disjoint_test_split(tmp_path):
+    train_mod = _import_with_stubs(
+        "train",
+        [
+            "yaml",
+            "wandb",
+            "matplotlib",
+            "matplotlib.pyplot",
+            "torchmetrics",
+            "torchmetrics.classification",
+        ],
+    )
+    image_dir, mask_dir = _make_synthetic_dir(tmp_path, count=20)
+
+    train_set, val_set, test_set = train_mod.create_dataset_splits(
+        image_dir=image_dir,
+        mask_dir=mask_dir,
+        val_percent=0.15,
+        test_percent=0.15,
+        augmentation=True,
+        dilate_mask=True,
+        seed=42,
+    )
+
+    assert test_set is not None
+    assert len(train_set) == 14
+    assert len(val_set) == 3
+    assert len(test_set) == 3
+    t_idx, v_idx, te_idx = (
+        set(train_set.indices),
+        set(val_set.indices),
+        set(test_set.indices),
+    )
+    assert t_idx.isdisjoint(v_idx) and t_idx.isdisjoint(te_idx) and v_idx.isdisjoint(te_idx)
+    assert t_idx | v_idx | te_idx == set(range(20))
+    assert test_set.dataset.dilate_mask is False
+
+
 def test_create_overlay_accepts_3d_single_channel_masks():
     eval_mod = _import_with_stubs(
         "evaluate",
@@ -117,3 +156,35 @@ def test_create_overlay_accepts_3d_single_channel_masks():
     assert overlay.min() >= 0.0 and overlay.max() <= 1.0
     assert overlay[0, 0, 1] == pytest.approx(0.2)  # true mask in green channel
     assert overlay[5, 5, 0] == pytest.approx(0.2)  # pred mask in red channel
+
+
+def test_boundary_f1_cldice_and_threshold_sweep():
+    eval_mod = _import_with_stubs(
+        "evaluate",
+        [
+            "wandb",
+            "matplotlib",
+            "matplotlib.pyplot",
+            "torchmetrics",
+            "torchmetrics.classification",
+        ],
+    )
+    true = torch.zeros((1, 1, 16, 16))
+    true[0, 0, 8, 2:14] = 1.0
+
+    # Shifted by 1 pixel -> 0 exact IoU, but 1.0 Boundary F1 with tolerance=2
+    shifted = torch.zeros((1, 1, 16, 16))
+    shifted[0, 0, 9, 2:14] = 1.0
+    assert eval_mod.boundary_f1_score(shifted, true, tolerance=2) == pytest.approx(
+        1.0, abs=1e-4
+    )
+    assert eval_mod.cldice_score(true, true) == pytest.approx(1.0, abs=1e-4)
+
+    # Optimal threshold should separate positives (0.3) from negatives (0.1)
+    probs = torch.full((1, 1, 8, 8), 0.1)
+    targets = torch.zeros((1, 1, 8, 8))
+    probs[0, 0, :2, :] = 0.3
+    targets[0, 0, :2, :] = 1.0
+    best_t, best_f1 = eval_mod.find_best_threshold(probs, targets)
+    assert 0.1 <= best_t < 0.3
+    assert best_f1 == pytest.approx(1.0)
