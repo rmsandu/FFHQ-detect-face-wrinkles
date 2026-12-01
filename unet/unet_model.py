@@ -90,20 +90,17 @@ class UNet(nn.Module):
         x3 = self.encoder3(x2)  # 1024x32x32
         x4 = self.encoder4(x3)  # 2048x16x16
 
-        # Apply attention gates only if enabled
+        # Decoder with attention-gated skip connections (gated by decoder features)
         if self.use_attention:
-            x3_att = self.att1(g=x4, x=x3)  # Attention between encoder4 and encoder3
-            x2_att = self.att2(g=x3, x=x2)  # Attention between encoder3 and encoder2
-            x1_att = self.att3(g=x2, x=x1)  # Attention between encoder2 and encoder1
-            x0_att = self.att4(g=x1, x=x0)  # Attention between encoder1 and encoder0
+            x = self.up1(x4, self.att1(g=x4, x=x3))
+            x = self.up2(x, self.att2(g=x, x=x2))
+            x = self.up3(x, self.att3(g=x, x=x1))
+            x = self.up4(x, self.att4(g=x, x=x0))
         else:
-            x3_att, x2_att, x1_att, x0_att = x3, x2, x1, x0
-
-        # Decoder with attention-gated skip connections
-        x = self.up1(x4, x3_att)
-        x = self.up2(x, x2_att)
-        x = self.up3(x, x1_att)
-        x = self.up4(x, x0_att)
+            x = self.up1(x4, x3)
+            x = self.up2(x, x2)
+            x = self.up3(x, x1)
+            x = self.up4(x, x0)
         x = self.up5(x, None)
         logits = self.outc(x)
         return (

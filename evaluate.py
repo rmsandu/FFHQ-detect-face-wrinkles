@@ -1,13 +1,12 @@
-import os
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch import Tensor
 from torchmetrics.classification import (
     BinaryAUROC,
+    BinaryAveragePrecision,
     BinaryF1Score,
     BinaryJaccardIndex,
     BinaryPrecision,
@@ -17,7 +16,61 @@ from tqdm import tqdm
 import wandb
 
 # Local imports
-from losses import binary_focal_loss, dice_loss
+from losses import binary_focal_loss, dice_loss, soft_cldice_loss
+
+
+def boundary_f1_score(pred_binary, true_masks, tolerance=2, eps=1e-6):
+    """Compute tolerance-based F1 score for thin structures (wrinkles, vessels).
+
+    A predicted pixel counts as a true positive if a ground-truth pixel lies
+    within `tolerance` pixels (L-inf / Chebyshev ball), and vice versa.
+    """
+    pred = pred_binary.unsqueeze(1) if pred_binary.dim() == 3 else pred_binary
+    true = true_masks.unsqueeze(1) if true_masks.dim() == 3 else true_masks
+    pred = (pred > 0.5).float()
+    true = (true > 0.5).float()
+
+    kernel = 2 * tolerance + 1
+    dilated_true = F.max_pool2d(true, kernel_size=kernel, stride=1, padding=tolerance)
+    dilated_pred = F.max_pool2d(pred, kernel_size=kernel, stride=1, padding=tolerance)
+
+    tp_prec = (pred * dilated_true).sum()
+    tp_rec = (true * dilated_pred).sum()
+    pred_sum = pred.sum()
+    true_sum = true.sum()
+
+    if pred_sum == 0 and true_sum == 0:
+        return 1.0
+    precision = (tp_prec + eps) / (pred_sum + eps)
+    recall = (tp_rec + eps) / (true_sum + eps)
+    return (2.0 * precision * recall / (precision + recall + eps)).item()
+
+
+def cldice_score(pred_binary, true_masks, iterations=3):
+    """Compute centerline Dice (clDice) score in [0, 1]."""
+    pred = (pred_binary > 0.5).float()
+    true = (true_masks > 0.5).float()
+    return float(1.0 - soft_cldice_loss(pred, true, iterations=iterations).item())
+
+
+def find_best_threshold(probs, targets, thresholds=None):
+    """Sweep probability thresholds and return (best_threshold, best_f1)."""
+    if thresholds is None:
+        thresholds = [round(t, 2) for t in np.linspace(0.05, 0.95, 19)]
+    probs_flat = probs.reshape(-1)
+    targets_flat = (targets.reshape(-1) > 0.5).float()
+
+    best_thresh = 0.5
+    best_f1 = -1.0
+    for thresh in thresholds:
+        preds = (probs_flat > thresh).float()
+        tp = (preds * targets_flat).sum()
+        denom = preds.sum() + targets_flat.sum()
+        f1 = float((2.0 * tp / denom).item()) if denom > 0 else 1.0
+        if f1 > best_f1:
+            best_f1 = f1
+            best_thresh = float(thresh)
+    return best_thresh, best_f1
 
 
 @torch.inference_mode()
@@ -31,13 +84,15 @@ def evaluate(
     save_images=False,
     run_name=None,
     mode="val",
+    threshold=0.5,
+    boundary_tolerance=2,
 ):
     """
-    Evaluates the performance of the model on the validation dataset.
+    Evaluates the performance of the model on the validation or test dataset.
 
     Args:
         net: PyTorch model.
-        dataloader: DataLoader for the validation set.
+        dataloader: DataLoader for the evaluation set.
         device: Device to run the model on (e.g., 'cuda' or 'cpu').
         amp: Use Automatic Mixed Precision (default: True).
         log_images: Whether to log validation images to W&B (default: False).
@@ -45,10 +100,12 @@ def evaluate(
         save_images: Whether to save validation images locally (default: False).
         run_name: Name of the current run (used for saving images).
         mode: Mode of evaluation ('val' or 'test').
+        threshold: Probability threshold for binarizing predictions (default: 0.5).
+        boundary_tolerance: Pixel tolerance for Boundary F1 metric (default: 2).
 
     Returns:
-        A dictionary of metrics (Dice, Precision, Recall, F1, AUC).
-
+        A dictionary of metrics (Precision, Recall, F1/Dice, AUC, PR-AUC, IoU,
+        Boundary F1, clDice, and averaged losses).
     """
     net.eval()
     num_val_batches = len(dataloader)
@@ -59,11 +116,14 @@ def evaluate(
         "recall": BinaryRecall().to(device),
         "f1": BinaryF1Score().to(device),  # BinaryF1Score is equivalent to Dice score
         "auc": BinaryAUROC().to(device),
+        "pr_auc": BinaryAveragePrecision().to(device),
         "iou": BinaryJaccardIndex().to(device),
     }
 
-    # Initialize loss tracking
+    # Initialize loss and thin-structure metric tracking
     losses = {"dice_loss": 0.0, "focal_loss": 0.0, "combined_loss": 0.0}
+    boundary_f1_total = 0.0
+    cldice_total = 0.0
 
     # Create save directory if needed
     save_dir = None
@@ -80,18 +140,6 @@ def evaluate(
             # Forward pass
             pred_masks = net(images)  # Raw logits
 
-            # Ensure proper shapes
-            # pred_masks = (
-            #     pred_masks.squeeze(1)
-            #     if pred_masks.dim() == 4 and pred_masks.size(1) == 1
-            #     else pred_masks
-            # )
-            # true_masks = (
-            #     true_masks.squeeze(1)
-            #     if true_masks.dim() == 4 and true_masks.size(1) == 1
-            #     else true_masks
-            # )
-
             # Calculate losses separately
             focal_loss_val = binary_focal_loss(pred_masks, true_masks)
             dice_loss_val = dice_loss(torch.sigmoid(pred_masks), true_masks)
@@ -103,14 +151,19 @@ def evaluate(
 
             # Get predictions for metrics
             pred_probs = torch.sigmoid(pred_masks)
-            pred_binary = (pred_probs > 0.5).float()
+            pred_binary = (pred_probs > threshold).float()
 
             # Update metrics
             for name, metric in metrics.items():
-                if name == "auc":
+                if name in ("auc", "pr_auc"):
                     metric.update(pred_probs, true_masks.long())
                 else:
                     metric.update(pred_binary, true_masks)
+
+            boundary_f1_total += boundary_f1_score(
+                pred_binary, true_masks, tolerance=boundary_tolerance
+            )
+            cldice_total += cldice_score(pred_binary, true_masks)
 
             # Handle image logging
             if (log_images or save_images) and batch_idx == 0:
@@ -127,6 +180,8 @@ def evaluate(
 
     # Compute final metrics
     results = {name: metric.compute().item() for name, metric in metrics.items()}
+    results["boundary_f1"] = boundary_f1_total / num_val_batches
+    results["cldice"] = cldice_total / num_val_batches
 
     # Add averaged losses
     for name, value in losses.items():

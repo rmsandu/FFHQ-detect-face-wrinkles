@@ -8,6 +8,7 @@ def test_double_conv_output_shape_and_channels():
     x = torch.randn(2, 3, 32, 32)
     out = layer(x)
     assert out.shape == (2, 16, 32, 32)
+    assert any(isinstance(m, torch.nn.Dropout2d) for m in layer.modules())
 
 
 def test_down_halves_spatial_dims():

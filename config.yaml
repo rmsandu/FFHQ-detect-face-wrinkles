@@ -18,3 +18,5 @@ wandb_entity: "ralucam-sandu"
 pretrained: True
 use_attention: True
 freeze_encoder: False
+batch_dice: True
+cldice_weight: 0.2
