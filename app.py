@@ -60,6 +60,7 @@ if not os.path.exists(CHECKPOINT_PATH) or not os.path.exists(FACE_PARSING_CHECKP
         ) from exc
 
 state_dict = load_safetensors(CHECKPOINT_PATH, device=device)
+use_attention = any(k.startswith("att1.") for k in state_dict.keys())
 model = (
     UNet(
         n_channels=3,
@@ -67,14 +68,19 @@ model = (
         bilinear=False,
         pretrained=True,
         freeze_encoder=True,
+        use_attention=use_attention,
     )
     .to(device)
     .eval()
 )
 
-model.load_state_dict(state_dict)  # <- shapes now match
+model.load_state_dict(state_dict)
 
-logging.info("Model loaded successfully from %s", CHECKPOINT_PATH)
+logging.info(
+    "Model loaded successfully from %s (use_attention=%s)",
+    CHECKPOINT_PATH,
+    use_attention,
+)
 # Preprocessing transformation
 wrinkle_transform = transforms.Compose(
     [
@@ -133,8 +139,11 @@ def preprocess_and_predict(
         gr.Warning("No wrinkle prediction found. YOU ARE PERFECT.")
 
     prob_map = wrinkle_prediction[0, 0]  # (H, W) in [0, 1]
-    wrinkle_mask = (prob_map > 0.5).astype(np.uint8)
-    wrinkle_percentage_unet = calculate_wrinkle_metrics(wrinkle_mask)
+    roi_mask = np.array(processed_face).sum(axis=-1) > 0
+    wrinkle_mask = ((prob_map > 0.5) & roi_mask).astype(np.uint8)
+    wrinkle_percentage_unet = calculate_wrinkle_metrics(
+        wrinkle_mask, roi_mask=roi_mask
+    )
     heatmap = _wrinkle_probability_heatmap(prob_map)
 
     annotations = [

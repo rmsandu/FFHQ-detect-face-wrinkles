@@ -30,3 +30,20 @@ def test_calculate_wrinkle_metrics_squeezes_batch_and_channel_dims():
     result_4d = calculate_wrinkle_metrics(mask_4d)
 
     assert result_2d == result_3d == result_4d
+
+
+def test_calculate_wrinkle_metrics_with_roi_mask():
+    mask = np.zeros((10, 10), dtype=np.uint8)
+    mask[0, :5] = 1  # 5 wrinkle pixels inside ROI
+    mask[9, :5] = 1  # 5 stray pixels outside ROI (should be ignored)
+
+    roi = np.zeros((10, 10), dtype=np.uint8)
+    roi[:5, :] = 1  # 50 ROI pixels total -> 5/50 = 10.0%
+
+    assert calculate_wrinkle_metrics(mask, roi_mask=roi) == 10.0
+
+
+def test_calculate_wrinkle_metrics_with_empty_roi_mask_is_zero():
+    mask = np.ones((10, 10), dtype=np.uint8)
+    roi = np.zeros((10, 10), dtype=np.uint8)
+    assert calculate_wrinkle_metrics(mask, roi_mask=roi) == 0.0
