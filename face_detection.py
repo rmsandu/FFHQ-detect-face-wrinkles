@@ -8,27 +8,36 @@ face_cascade = cv2.CascadeClassifier(
 )
 
 
-def calculate_wrinkle_metrics(mask: np.ndarray) -> tuple[float, int]:
+def calculate_wrinkle_metrics(
+    mask: np.ndarray, roi_mask: np.ndarray | None = None
+) -> float:
     """
-    Calculate wrinkle metrics: percentage of pixels and wrinkle count.
+    Calculate wrinkle percentage over either the full image or a valid ROI mask.
 
     Args:
         mask (np.ndarray): Binary wrinkle mask (0 and 1).
+        roi_mask (np.ndarray | None): Optional binary ROI mask (e.g. parsed face skin).
+            When provided, percentage is computed strictly within ROI pixels.
 
     Returns:
-        float: Wrinkle percentage relative to total pixels.
-        int: Wrinkle count (number of connected wrinkle regions).
+        float: Wrinkle percentage rounded to 2 decimal places.
     """
     mask = mask.astype(np.uint8)
     if mask.ndim == 4:  # If the mask has shape (1, 1, H, W)
         mask = np.squeeze(mask, axis=(0, 1))
     elif mask.ndim == 3:  # If the mask has shape (1, H, W)
         mask = np.squeeze(mask, axis=0)
-    wrinkle_percentage = (np.sum(mask > 0) / mask.size) * 100
 
-    # Calculate wrinkle count using connected components
+    if roi_mask is not None:
+        roi = np.squeeze(roi_mask > 0)
+        roi_area = int(np.sum(roi))
+        if roi_area == 0:
+            return 0.0
+        wrinkle_percentage = (np.sum((mask > 0) & roi) / roi_area) * 100
+    else:
+        wrinkle_percentage = (np.sum(mask > 0) / mask.size) * 100
 
-    return round(wrinkle_percentage, 2)
+    return round(float(wrinkle_percentage), 2)
 
 
 def detect_face(img: Image.Image):

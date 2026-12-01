@@ -84,3 +84,45 @@ def test_transform_pipelines_run_without_error(transform_factory):
     transformed = transform_factory()(image=image, mask=mask)
 
     assert transformed["image"].shape[1:] == (512, 512)
+
+
+def test_dataset_without_transform_resizes_to_512(synthetic_dataset_dirs):
+    image_dir, mask_dir = synthetic_dataset_dirs
+    dataset = WrinkleDataset(
+        image_dir=image_dir,
+        mask_dir=mask_dir,
+        transform=None,
+        dilate_mask=False,
+    )
+    sample = dataset[0]
+    assert sample["image"].shape == (3, 512, 512)
+    assert sample["mask"].shape == (1, 512, 512)
+    assert set(sample["mask"].unique().tolist()).issubset({0.0, 1.0})
+
+
+def test_dataset_handles_mismatched_image_and_mask_sizes(tmp_path):
+    image_dir = tmp_path / "images"
+    mask_dir = tmp_path / "masks"
+    image_dir.mkdir()
+    mask_dir.mkdir()
+
+    image = Image.fromarray(
+        (np.random.rand(128, 128, 3) * 255).astype(np.uint8), mode="RGB"
+    )
+    mask = np.zeros((64, 64), dtype=np.uint8)
+    mask[:16, :] = 255
+    mask_img = Image.fromarray(mask, mode="L")
+
+    image.save(image_dir / "00000.png")
+    mask_img.save(mask_dir / "00000.png")
+
+    dataset = WrinkleDataset(
+        image_dir=image_dir,
+        mask_dir=mask_dir,
+        transform=get_debug_transforms(),
+        dilate_mask=True,
+    )
+    sample = dataset[0]
+    assert sample["image"].shape == (3, 512, 512)
+    assert sample["mask"].shape == (1, 512, 512)
+    assert set(sample["mask"].unique().tolist()).issubset({0.0, 1.0})

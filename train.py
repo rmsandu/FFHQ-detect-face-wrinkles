@@ -25,6 +25,49 @@ def load_config(config_file):
         return yaml.safe_load(file)
 
 
+def create_train_val_datasets(
+    image_dir,
+    mask_dir,
+    val_percent,
+    augmentation=True,
+    dilate_mask=False,
+    seed=42,
+):
+    """Build train and validation Subsets without leaking train transforms into val."""
+    train_transform = (
+        get_augmentation_transforms() if augmentation else get_debug_transforms()
+    )
+    val_transform = get_debug_transforms()
+
+    train_dataset = WrinkleDataset(
+        image_dir=image_dir,
+        mask_dir=mask_dir,
+        transform=train_transform,
+        calculate_weights=False,
+        dilate_mask=dilate_mask,
+    )
+    val_dataset = WrinkleDataset(
+        image_dir=image_dir,
+        mask_dir=mask_dir,
+        transform=val_transform,
+        calculate_weights=False,
+        dilate_mask=False,
+    )
+
+    n_total = len(train_dataset)
+    n_val = int(n_total * val_percent)
+    n_train = n_total - n_val
+
+    generator = torch.Generator().manual_seed(seed)
+    train_indices, val_indices = random_split(
+        range(n_total), [n_train, n_val], generator=generator
+    )
+
+    train_set = torch.utils.data.Subset(train_dataset, list(train_indices))
+    val_set = torch.utils.data.Subset(val_dataset, list(val_indices))
+    return train_set, val_set
+
+
 def train_model(model, device, config):
     """Trains the U-Net model on the wrinkle segmentation task."""
     # Extract configuration
@@ -35,7 +78,7 @@ def train_model(model, device, config):
     weight_decay = config["weight_decay"]
     gradient_clipping = config["gradient_clipping"]
     amp = config["amp"]
-    dilate_mask = config.get("dilate_masks", False)
+    dilate_mask = config.get("dilate_mask", False)
     checkpoint_dir = Path(config["checkpoint_dir"])
     image_dir = Path(config["image_dir"])
     mask_dir = Path(config["mask_dir"])
@@ -62,49 +105,16 @@ def train_model(model, device, config):
     if len(image_files) == 0:
         raise RuntimeError(f"No image files found in: {image_dir}")
 
-    # Create dataset and splits
-    transform = (
-        get_augmentation_transforms()
-        if config["augmentation"]
-        else get_debug_transforms()
-    )
-    dataset = WrinkleDataset(
+    # Create train/val datasets (augmentations and dilation applied to train only)
+    train_set, val_set = create_train_val_datasets(
         image_dir=image_dir,
         mask_dir=mask_dir,
-        transform=transform,
-        calculate_weights=False,
-        dilate_mask=False,
+        val_percent=val_percent,
+        augmentation=config["augmentation"],
+        dilate_mask=dilate_mask,
     )
+    n_train = len(train_set)
 
-    # Calculate splits
-    n_val = int(len(dataset) * val_percent)
-    n_train = len(dataset) - n_val
-
-    # Create splits with fixed seed
-    generator = torch.Generator().manual_seed(42)
-    train_set, val_set = random_split(dataset, [n_train, n_val], generator=generator)
-    train_indices, val_indices = torch.utils.data.random_split(
-        range(len(dataset)), [n_train, n_val], generator=generator
-    )
-
-    train_dataset = WrinkleDataset(
-        image_dir=image_dir,
-        mask_dir=mask_dir,
-        transform=transform,
-        calculate_weights=False,
-        dilate_mask=False,  # <-- Only train gets dilation
-    )
-
-    val_dataset = WrinkleDataset(
-        image_dir=image_dir,
-        mask_dir=mask_dir,
-        transform=transform,
-        calculate_weights=False,
-        dilate_mask=False,
-    )
-    # Create subsets
-    train_set = torch.utils.data.Subset(train_dataset, train_indices)
-    val_set = torch.utils.data.Subset(val_dataset, val_indices)
     # Create dataloaders
     loader_args = {
         "batch_size": batch_size,

@@ -83,14 +83,11 @@ class WrinkleDataset(Dataset):
         pil_image = Image.open(img_path).convert("RGB")
         pil_mask = Image.open(mask_path).convert("L")
 
-        # Resize masks to match image size if they don't match
+        # Align mask size to image size if they differ before dilation
         if pil_image.size != pil_mask.size:
             logging.warning(f"Resizing mask to match image size for {self.images[idx]}")
-            pil_image = pil_image.resize(
-                (512, 512), Image.Resampling.LANCZOS
-            )  # Better quality for images
             pil_mask = pil_mask.resize(
-                (512, 512), Image.Resampling.NEAREST
+                pil_image.size, Image.Resampling.NEAREST
             )  # Preserve binary values for masks
 
         # Convert to numpy arrays after ensuring sizes match
@@ -107,19 +104,23 @@ class WrinkleDataset(Dataset):
                 else dilated_mask
             )
 
-        # Now apply any additional resizing if needed (though we've already resized)
-        basic_transform = A.Compose(
-            [
-                A.Resize(
-                    height=512,
-                    width=512,
-                    interpolation=cv2.INTER_LANCZOS4,  # For image
-                    mask_interpolation=cv2.INTER_NEAREST,
-                )  # For mask
-            ]
-        )
-        transformed = basic_transform(image=image, mask=mask)
-        image, mask = transformed["image"], transformed["mask"]
+        # Resize here only when no Albumentations transform pipeline will handle it
+        if (self.transform is None or self.calculate_weights) and image.shape[:2] != (
+            512,
+            512,
+        ):
+            basic_transform = A.Compose(
+                [
+                    A.Resize(
+                        height=512,
+                        width=512,
+                        interpolation=cv2.INTER_LANCZOS4,
+                        mask_interpolation=cv2.INTER_NEAREST,
+                    )
+                ]
+            )
+            transformed = basic_transform(image=image, mask=mask)
+            image, mask = transformed["image"], transformed["mask"]
 
         # Verify image dimensions
         assert (
@@ -193,15 +194,16 @@ def get_debug_transforms():
     """Returns a set of minimal transforms for debugging."""
     return A.Compose(
         [
-            A.Resize(512, 512),
+            A.Resize(
+                height=512,
+                width=512,
+                interpolation=cv2.INTER_LANCZOS4,
+                mask_interpolation=cv2.INTER_NEAREST,
+            ),
             A.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
             ToTensorV2(transpose_mask=True),  # This will ensure proper mask dimensions
         ]
     )
-
-
-# Initialize the Weight Transforms
-# Initialize the Weight Transforms
 
 
 # Transforms with basic augmentations for training
@@ -209,7 +211,12 @@ def get_augmentation_transforms():
     """Returns a set of augmentation transforms for training."""
     return A.Compose(
         [
-            A.Resize(height=512, width=512),
+            A.Resize(
+                height=512,
+                width=512,
+                interpolation=cv2.INTER_LANCZOS4,
+                mask_interpolation=cv2.INTER_NEAREST,
+            ),
             A.Rotate(limit=15, p=0.5),
             A.HorizontalFlip(p=0.5),
             A.Affine(

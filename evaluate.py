@@ -99,6 +99,7 @@ def evaluate(
             # Update loss tracking
             losses["dice_loss"] += dice_loss_val.item()
             losses["focal_loss"] += focal_loss_val.item()
+            losses["combined_loss"] += (focal_loss_val + dice_loss_val).item()
 
             # Get predictions for metrics
             pred_probs = torch.sigmoid(pred_masks)
@@ -145,12 +146,15 @@ def create_overlay(image, true_mask, pred_mask):
 
     Args:
         image: NumPy array of the input image (HWC, normalized to [0, 1]).
-        true_mask: NumPy array of the true mask (HW, binary).
-        pred_mask: NumPy array of the predicted mask (HW, binary).
+        true_mask: NumPy array of the true mask (HW or 1HW, binary).
+        pred_mask: NumPy array of the predicted mask (HW or 1HW, binary).
 
     Returns:
         A NumPy array of the overlayed image.
     """
+    true_mask = np.squeeze(true_mask)
+    pred_mask = np.squeeze(pred_mask)
+
     true_mask_color = np.zeros_like(image)
     true_mask_color[:, :, 1] = true_mask  # Green channel for true mask
 
@@ -179,9 +183,10 @@ def _log_images(
     """Helper function to log/save validation images"""
     for i in range(min(len(images), 5)):  # Limit to 5 images
         img = images[i].cpu().permute(1, 2, 0).numpy()  # Convert to HWC
-        img = (img - img.min()) / (img.max() - img.min())  # Normalize to [0, 1]
-        true_mask = true_masks[i].cpu().numpy()
-        pred_mask = pred_masks[i].cpu().numpy()
+        denom = img.max() - img.min()
+        img = (img - img.min()) / denom if denom > 0 else np.zeros_like(img)
+        true_mask = true_masks[i].squeeze(0).cpu().numpy()
+        pred_mask = pred_masks[i].squeeze(0).cpu().numpy()
 
         # Create overlay
         overlay_img = create_overlay(img, true_mask, pred_mask)
